@@ -390,8 +390,14 @@ func (s *Server) RateLimited(next http.Handler) http.Handler {
 
 func (s *Server) RequireAPIKey(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/healthz" || r.URL.Path == "/metrics" || r.URL.Path == "/openapi.json" || s.APIKey == "" {
+		if r.URL.Path == "/healthz" || r.URL.Path == "/metrics" || r.URL.Path == "/openapi.json" {
 			next.ServeHTTP(w, r)
+			return
+		}
+		// Fail closed: an unconfigured key refuses every application request
+		// rather than letting all of them through.
+		if s.APIKey == "" {
+			errorJSON(w, http.StatusServiceUnavailable, "API key is not configured")
 			return
 		}
 		provided := r.Header.Get("X-API-Key")

@@ -65,7 +65,7 @@ Services:
 - Health: `http://localhost:8083/healthz`
 - Metrics: `http://localhost:8083/metrics`
 
-The Compose API uses the local development key `dev-api-key`. Send it as `X-API-Key` on application requests. Set `API_KEY` to a long secret outside local development.
+The Compose API uses the local development key `dev-api-key`. Send it as `X-API-Key` on application requests. Set `API_KEY` to a long secret outside local development. The API refuses to start without `API_KEY`; the worker does not need it.
 
 Reset the demo database:
 
