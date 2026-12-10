@@ -237,3 +237,15 @@ Workers lease notifications for sixty seconds before delivery. A recovery loop p
 - Add tenant isolation, provider webhooks, OpenTelemetry, and a dead-letter workflow.
 - Replace the single development API key with tenant-scoped credentials and role-based authorization.
 - Move secrets and local database credentials to a secret manager.
+
+## Known Limitations
+
+- **No per-user scoping.** Any holder of the API key can read and change every user, rule and notification.
+- **Rate limiting is per client IP**, so callers behind one proxy share a budget.
+- The three-attempt retry limit and its backoff are fixed in the worker, not configurable.
+- Worker retry and lease recovery have no dedicated automated test.
+
+## Documentation
+
+- OpenAPI: `GET /openapi.json`, source at [`internal/handlers/openapi.json`](internal/handlers/openapi.json)
+- [Technical requirements](docs/TRD.md), with requirement-to-code-to-test traceability
