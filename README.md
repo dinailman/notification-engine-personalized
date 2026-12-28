@@ -1,251 +1,115 @@
+# notification-engine-personalized
+
 [![CI](https://github.com/dinailman/notification-engine-personalized/actions/workflows/ci.yml/badge.svg)](https://github.com/dinailman/notification-engine-personalized/actions/workflows/ci.yml)
 
-# Personalized Notification Engine
+A Go service that sends each user the right reminder at the right local time, once. It stores users, channel preferences and rules, turns scheduled rules and incoming events into notifications, holds them during the user's quiet hours, and delivers them through a worker with retries and a log of every attempt.
 
-Production-style Go notification service that personalizes user engagement messages for SaaS and marketplace products.
+The full design is in [docs/TRD.md](docs/TRD.md).
 
-## Problem
+## What it shows
 
-Engagement products need timely, relevant reminders without spamming users. This service stores user preferences, evaluates scheduled and event-driven rules, queues notifications for delivery, records every attempt, and exposes delivery analytics.
+- **No duplicate notifications per event.** `POST /events` is idempotent on `external_id`. A test fires 50 concurrent ingests of the same event against one matching rule and gets one event and one notification back. The guarantee lives in PostgreSQL (a unique `external_id` for events, and a partial unique index on `(user_id, rule_id, occurrence_date)` for scheduled rules), not in application locks.
+- **Scheduling in each user's own time zone.** The scheduler fires rules at local time, at most once per user, rule and local date, and is tested across midnight and both daylight-saving transitions.
+- **Quiet hours.** Notifications raised inside a user's quiet hours, including windows that wrap past midnight, are held until the window ends.
+- **Delivery that survives crashes.** Workers lease a notification for 60 seconds. If a worker dies, a recovery loop puts the notification back on the queue. Failed sends retry with backoff (1 s, 2 s) up to 3 attempts, and every attempt is logged.
+- **PostgreSQL as the source of truth.** Redis carries only notification ids, so losing Redis costs latency, not data.
+- **Safe defaults.** API key checked in constant time (the API won't start without one), Redis rate limiting, strict JSON decoding, and a test that fails if any route is missing from the OpenAPI spec.
 
 ## Architecture
 
-```text
-Client -> REST API -> PostgreSQL (source of truth)
-                 -> Redis queue and rate limiter
-
-Worker -> Redis queue -> mock sender -> notification status + attempt log
-       -> scheduler -> scheduled notifications -> Redis queue
+```mermaid
+flowchart LR
+    C[Client] -->|X-API-Key| RL[Rate limiter] --> API[cmd/api]
+    API --> PG[(PostgreSQL 16)]
+    API -->|notification ids| R[(Redis list)]
+    SCH[Scheduler] --> PG
+    SCH --> R
+    R --> W[cmd/worker<br/>lease 60s]
+    W --> S[Mock sender]
+    W -->|status, attempt logs| PG
+    PG -->|due and unleased| REC[Recovery loop<br/>every 15s] -->|requeue ids| R
 ```
 
-Redis carries notification IDs rather than full payloads. PostgreSQL owns users, preferences, rules, events, notification state, and audit logs. This keeps retries inspectable and makes duplicate event ingestion safe.
+Sequence, state and data-model diagrams are in [docs/TRD.md](docs/TRD.md).
 
-## Proof: duplicate events under concurrency
+## Tech stack
 
-A provider retries a webhook, or two callbacks arrive together, and the user is notified twice for one real event.
+Go 1.25, PostgreSQL 16, Redis 7, pgx v5, go-redis v9, Docker Compose, GitHub Actions.
 
-Ingestion is keyed on a caller-supplied `external_id`. The guarantee is enforced by PostgreSQL, not by application logic: `migrations/001_init.sql` declares the column `external_id TEXT UNIQUE`, and the insert in `CreateEvent` is `ON CONFLICT (external_id) DO NOTHING`, so a losing caller blocks until the winner commits, then resolves the existing event instead of matching rules a second time.
-
-`TestConcurrentIngestCreatesOneNotification` in `tests/integration` releases 50 goroutines from one channel to ingest a single `external_id` against a throwaway database, and asserts that every caller resolves to the same event, that exactly one caller reports creating a notification, that the user holds one notification, and that `count(*)` on `events` for that `external_id` is 1.
-
-```bash
-TEST_DATABASE_URL='postgres://postgres:postgres@localhost:15435/notifications_test?sslmode=disable' go test ./tests/integration -run TestConcurrentIngestCreatesOneNotification -v
-```
-
-## Features
-
-- User management with timezone and active state
-- Email, push, and in-app preferences
-- Daily and weekly frequencies
-- Scheduled reminder rules evaluated in each user's timezone, including DST transitions
-- Per-user quiet hours that hold delivery until the window closes
-- Event-driven rules such as `task_completed` or `document_uploaded`
-- Idempotent event ingestion using `external_id`
-- Redis-backed notification queue
-- Separate worker process with mock sender
-- Three-attempt retry handling with exponential backoff
-- Notification and attempt logs
-- Redis-backed API rate limiting
-- Daily, per-user, and per-channel analytics
-- PostgreSQL migrations and seed data
-- Health, metrics, and OpenAPI endpoints
-
-## Run Locally
+## Run it
 
 ```bash
 docker compose up -d --build
 ```
 
-Services:
+This starts PostgreSQL (host port 15435), Redis (16380), the API on http://localhost:8083 and the worker. Compose sets the API key to `dev-api-key`, for local use only. Seed data comes from `migrations/002_seed.sql`.
 
-- API: `http://localhost:8083`
-- PostgreSQL: `localhost:15435`
-- Redis: `localhost:16380`
-- OpenAPI JSON: `http://localhost:8083/openapi.json`
-- Health: `http://localhost:8083/healthz`
-- Metrics: `http://localhost:8083/metrics`
-
-The Compose API uses the local development key `dev-api-key`. Send it as `X-API-Key` on application requests. Set `API_KEY` to a long secret outside local development. The API refuses to start without `API_KEY`; the worker does not need it.
-
-Reset the demo database:
-
-```bash
-docker compose down -v
-docker compose up -d --build
-```
-
-## Example Flow
-
-Create a user:
-
-```bash
-curl -X POST http://localhost:8083/users \
-  -H 'X-API-Key: dev-api-key' \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "email":"sam@example.com",
-    "name":"Sam Lee",
-    "timezone":"Asia/Jakarta",
-    "quiet_hours_start":"22:00",
-    "quiet_hours_end":"07:00",
-    "preferences":[
-      {"channel":"email","frequency":"daily","enabled":true},
-      {"channel":"in_app","frequency":"weekly","enabled":true}
-    ]
-  }'
-```
-
-Quiet hours are optional `HH:MM` local times, sent as both halves or neither, and wrap past midnight.
-
-Create an event rule:
-
-```bash
-curl -X POST http://localhost:8083/users/{user_id}/rules \
-  -H 'X-API-Key: dev-api-key' \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "name":"Task summary",
-    "trigger_type":"event",
-    "event_type":"task_completed",
-    "channel":"in_app",
-    "subject_template":"Your summary is ready",
-    "body_template":"Your {{event_type}} summary is ready.",
-    "enabled":true
-  }'
-```
-
-Ingest activity:
+Send the key with every application request. This one records an event for the seeded user, which creates a notification:
 
 ```bash
 curl -X POST http://localhost:8083/events \
-  -H 'X-API-Key: dev-api-key' \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "user_id":"{user_id}",
-    "event_type":"task_completed",
-    "external_id":"task-2026-0001",
-    "payload":{"items_completed":3}
-  }'
+  -H "X-API-Key: dev-api-key" \
+  -H "Content-Type: application/json" \
+  -d '{"user_id":"10000000-0000-0000-0000-000000000001","event_type":"task_completed","external_id":"task-1"}'
 ```
 
-The API stores the event, matches enabled rules and preferences, creates pending notifications, and pushes their IDs to Redis. The worker consumes the IDs and logs mock delivery.
-
-Ingesting one `external_id` from 50 concurrent callers leaves one event row and one notification: `TestConcurrentIngestCreatesOneNotification` in `tests/integration`.
-
-A notification raised inside the user's quiet window is held until the window closes and returned under `deferred_notification_ids`.
-
-Create a daily digest reminder:
+Then list that user's notifications:
 
 ```bash
-curl -X POST http://localhost:8083/users/{user_id}/rules \
-  -H 'X-API-Key: dev-api-key' \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "name":"Daily digest reminder",
-    "trigger_type":"scheduled",
-    "scheduled_time":"20:00",
-    "frequency":"daily",
-    "channel":"email",
-    "subject_template":"Your daily digest is ready",
-    "body_template":"Here's what changed on your account today.",
-    "enabled":true
-  }'
+curl -H "X-API-Key: dev-api-key" http://localhost:8083/users/10000000-0000-0000-0000-000000000001/notifications
 ```
 
-The scheduler evaluates due rules every ten seconds. Each tick claims the window since the previous tick in each user's own timezone, so this rule fires at 20:00 local time rather than 20:00 UTC. Notifications are unique per rule per user-local day.
+`/healthz`, `/metrics` and `/openapi.json` need no key. The full API is described at http://localhost:8083/openapi.json.
 
-## API
+Reset the demo data with `docker compose down -v`, then start the stack again.
 
-```text
-POST   /users
-GET    /users/{id}
-PATCH  /users/{id}
-GET    /users/{id}/preferences
-PUT    /users/{id}/preferences
-POST   /users/{id}/rules
-GET    /users/{id}/rules
-PATCH  /rules/{id}
-DELETE /rules/{id}
-POST   /events
-GET    /users/{id}/events
-GET    /users/{id}/notifications
-GET    /notifications/{id}
-GET    /notifications/{id}/logs
-GET    /analytics/notifications
-GET    /healthz
-GET    /metrics
-GET    /openapi.json
-```
+## Tests
 
-Analytics example:
+| Suite | Command |
+| --- | --- |
+| Unit | `go test -race ./...` |
+| Integration | see below |
+| End to end | `E2E_BASE_URL=http://localhost:8083 go test ./tests/e2e -v` (with Compose running) |
+
+Integration tests drop and re-create the schema, so point `TEST_DATABASE_URL` at a throwaway database such as `notifications_test`. With Compose running:
 
 ```bash
-curl 'http://localhost:8083/analytics/notifications?from=2026-08-01&to=2026-09-01&channel=in_app' \
-  -H 'X-API-Key: dev-api-key'
-```
-
-The response includes `total_sent`, `by_day`, `by_user`, and `by_channel`.
-
-## Testing
-
-Run local checks:
-
-```bash
-gofmt -w .
-go test ./...
-go test -race ./...
-go vet ./...
-go build ./cmd/api
-go build ./cmd/worker
-docker compose config
-```
-
-Run the PostgreSQL-backed repository tests. They are skipped unless `TEST_DATABASE_URL` is set, and they drop and re-apply the schema, so point them at a throwaway database:
-
-```bash
-docker compose up -d postgres redis
 docker compose exec -T postgres psql -U postgres -c 'CREATE DATABASE notifications_test'
 TEST_DATABASE_URL='postgres://postgres:postgres@localhost:15435/notifications_test?sslmode=disable' \
 TEST_REDIS_ADDR='localhost:16380' \
   go test -race ./tests/integration -v
 ```
 
-Run the Docker-backed lifecycle test:
+Without those variables the integration and end-to-end tests are skipped. CI runs gofmt, vet, build and the race tests against PostgreSQL 16 and Redis 7, without the end-to-end suite.
 
-```bash
-docker compose up -d --build
-E2E_BASE_URL=http://localhost:8083 go test ./tests/e2e -v
-docker compose down -v
-```
+## Configuration
 
-The mock sender logs successful delivery. Put `fail_delivery` in a notification body to exercise retry behavior; after three attempts the notification becomes `failed`.
+Code defaults, used when a variable is unset:
 
-Workers lease notifications for sixty seconds before delivery. A recovery loop periodically requeues pending notifications whose lease expired, allowing work to resume after a worker crash without treating Redis as the source of truth.
+| Variable | Default |
+| --- | --- |
+| `HTTP_ADDR` | `:8083` |
+| `API_KEY` | none, required by the API |
+| `DATABASE_URL` | `postgres://postgres:postgres@localhost:5435/notifications?sslmode=disable` |
+| `REDIS_ADDR` | `localhost:16380` |
+| `REDIS_PASSWORD` | empty |
+| `REDIS_DB` | `0` |
+| `QUEUE_NAME` | `notifications:pending` |
+| `WORKER_COUNT` | `4` |
+| `SCHEDULER_INTERVAL_SECONDS` | `10` |
+| `RATE_LIMIT_PER_MINUTE` | `120` |
+| `SHUTDOWN_SECONDS` | `10` |
 
-## Design Notes
+Compose publishes PostgreSQL on 15435, not 5435, so set `DATABASE_URL` if you run the API or worker outside Docker against it.
 
-- Workers lease a notification for sixty seconds and a recovery loop requeues expired leases, which recovers a crashed delivery without the second write path an outbox needs.
-- Redis carries notification IDs rather than payloads, so losing the queue costs delivery latency and never message content.
-- PostgreSQL is the sole source of truth for notification state; Redis holds work to do, not a second ledger to reconcile.
-- A scheduled rule fires once on the repeated hour at fall back, because a duplicate notification costs a user more than a slightly early one.
+## Known limits
 
-## Production Considerations
+This is a portfolio service, and these are deliberate gaps:
 
-- Use an outbox table to make database writes and queue publication atomic.
-- Replace the mock sender with provider adapters for email, push, and in-app delivery.
-- Use Kafka or a durable managed queue for higher throughput.
-- Add tenant isolation, provider webhooks, OpenTelemetry, and a dead-letter workflow.
-- Replace the single development API key with tenant-scoped credentials and role-based authorization.
-- Move secrets and local database credentials to a secret manager.
+- Delivery goes through a mock sender. There are no real email, push or in-app providers yet.
+- There is no tenant or user scoping: any key holder can read and change any user.
+- Notifications are committed before their ids reach Redis. The recovery loop bounds the delay if a push is lost; an outbox would close the gap.
+- Retry count and backoff are fixed in the worker, and worker retry and the recovery loop have no direct automated test yet.
+- Rate limiting is per client IP, so callers behind one proxy share a budget.
 
-## Known Limitations
-
-- **No per-user scoping.** Any holder of the API key can read and change every user, rule and notification.
-- **Rate limiting is per client IP**, so callers behind one proxy share a budget.
-- The three-attempt retry limit and its backoff are fixed in the worker, not configurable.
-- Worker retry and lease recovery have no dedicated automated test.
-
-## Documentation
-
-- OpenAPI: `GET /openapi.json`, source at [`internal/handlers/openapi.json`](internal/handlers/openapi.json)
-- [Technical requirements](docs/TRD.md), with requirement-to-code-to-test traceability
+Production next steps (outbox, real providers with delivery receipts, a dead-letter workflow, tenant isolation, OpenTelemetry) are listed in [section 15 of the design doc](docs/TRD.md#15-production-considerations).
