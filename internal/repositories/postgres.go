@@ -457,7 +457,7 @@ func (r *Repository) Analytics(ctx context.Context, from, to time.Time, userID, 
 	if err := r.DB.QueryRow(ctx, `SELECT count(*) FROM notifications`+where, args...).Scan(&out.TotalSent); err != nil {
 		return out, err
 	}
-	rows, err := r.DB.Query(ctx, `SELECT sent_at::date,count(*) FROM notifications`+where+` GROUP BY sent_at::date ORDER BY sent_at::date`, args...)
+	rows, err := r.DB.Query(ctx, `SELECT sent_at::date::text,count(*) FROM notifications`+where+` GROUP BY sent_at::date ORDER BY sent_at::date`, args...)
 	if err != nil {
 		return out, err
 	}
